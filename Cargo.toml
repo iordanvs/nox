@@ -1,0 +1,13 @@
+[package]
+name = "nox-converter"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "nox"
+path = "src/main.rs"
+
+[dependencies]
+sha2 = "0.11"
+zip = { version = "9.9", default-features = false }
