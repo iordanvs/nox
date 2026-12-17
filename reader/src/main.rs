@@ -1,5 +1,6 @@
 // One black window. The Bruno cover stands in the first place of the shelf.
-// A click on that cover opens the first page. The wheel and the arrow keys turn the page sideways.
+// A click on that cover opens a white page, centered in the black window.
+// The wheel and the arrow keys turn that page sideways.
 // The path is fixed on purpose: this step shows one book, not a shelf of choices.
 
 use std::collections::HashMap;
@@ -27,11 +28,14 @@ const GAP: f64 = 16.0;
 const MARGIN: f64 = 28.0;
 
 const TEXT_PX: f64 = 18.0;
-const PAGE_MARGIN: f64 = 56.0;
+const PAGE_MARGIN: f64 = 36.0;
 const MEASURE: f64 = 640.0;
-const INK_R: u32 = 232;
-const INK_G: u32 = 224;
-const INK_B: u32 = 208;
+const PAGE_FRAME: f64 = 48.0;
+const PAGE_RATIO: f64 = 0.66;
+const PAPER: u32 = 0x00FF_FFFF;
+const INK_R: u32 = 0;
+const INK_G: u32 = 0;
+const INK_B: u32 = 0;
 const TURN: Duration = Duration::from_millis(180);
 
 struct Cover {
@@ -65,6 +69,8 @@ struct Page {
     start: usize,
     end: usize,
     lines: Vec<Line>,
+    width: u32,
+    height: u32,
     px: f32,
     margin_x: f32,
     margin_y: f32,
@@ -356,7 +362,7 @@ impl App {
         let height = spread.height;
         let scale = f64::from_bits(spread.scale_bits);
         spread.next = if end < self.words.len() {
-            Some(layout_page(&self.words, end, &self.roman, &self.italic, width, height, scale))
+            Some(layout_sheet(&self.words, end, &self.roman, &self.italic, width, height, scale))
         } else {
             None
         };
@@ -402,13 +408,15 @@ impl App {
             let spread = self.spread.as_ref().expect("the book has no page");
             buffer.fill(0);
             let shift = self.shift;
-            let page_w = width.get() as f64;
+            let window_w = width.get() as f64;
+            let (page_x, page_y, _, _) = sheet_box(width.get(), height.get(), scale);
             paint_page(
                 &mut buffer,
                 width.get(),
                 height.get(),
                 &spread.current,
-                -shift,
+                page_x - shift,
+                page_y,
                 &self.roman,
                 &self.italic,
                 &mut self.rasters,
@@ -420,7 +428,8 @@ impl App {
                         width.get(),
                         height.get(),
                         next,
-                        page_w - shift,
+                        page_x + window_w - shift,
+                        page_y,
                         &self.roman,
                         &self.italic,
                         &mut self.rasters,
@@ -433,7 +442,8 @@ impl App {
                         width.get(),
                         height.get(),
                         prev,
-                        -page_w - shift,
+                        page_x - window_w - shift,
+                        page_y,
                         &self.roman,
                         &self.italic,
                         &mut self.rasters,
@@ -462,9 +472,9 @@ impl App {
         self.glide = None;
         self.pending = 0;
         self.dragging = false;
-        let current = layout_page(&self.words, self.place, &self.roman, &self.italic, width, height, scale);
+        let current = layout_sheet(&self.words, self.place, &self.roman, &self.italic, width, height, scale);
         let next = if current.end < self.words.len() {
-            Some(layout_page(&self.words, current.end, &self.roman, &self.italic, width, height, scale))
+            Some(layout_sheet(&self.words, current.end, &self.roman, &self.italic, width, height, scale))
         } else {
             None
         };
@@ -489,7 +499,8 @@ impl App {
         let width = spread.width;
         let height = spread.height;
         let scale = f64::from_bits(spread.scale_bits);
-        let prev = page_before(&self.words, self.place, &self.roman, &self.italic, width, height, scale);
+        let (_, _, page_w, page_h) = sheet_box(width, height, scale);
+        let prev = page_before(&self.words, self.place, &self.roman, &self.italic, page_w, page_h, scale);
         if let Some(spread) = &mut self.spread {
             spread.prev = prev;
         }
@@ -524,6 +535,31 @@ impl App {
 
 fn sane_scale(scale: f64) -> f64 {
     if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
+/// The white page, centered in the black window. Wider windows keep the book shape
+/// and leave the extra black at the sides.
+fn sheet_box(width: u32, height: u32, scale: f64) -> (f64, f64, u32, u32) {
+    let scale = sane_scale(scale);
+    let frame = (PAGE_FRAME * scale).max(8.0);
+    let max_w = (width as f64 - frame * 2.0).max(1.0);
+    let max_h = (height as f64 - frame * 2.0).max(1.0);
+    let mut page_h = max_h;
+    let mut page_w = page_h * PAGE_RATIO;
+    if page_w > max_w {
+        page_w = max_w;
+        page_h = page_w / PAGE_RATIO;
+    }
+    let page_w = page_w.round().max(1.0) as u32;
+    let page_h = page_h.round().max(1.0) as u32;
+    let x = (width as f64 - page_w as f64) / 2.0;
+    let y = (height as f64 - page_h as f64) / 2.0;
+    (x, y, page_w, page_h)
+}
+
+fn layout_sheet(words: &str, start: usize, roman: &Font, italic: &Font, width: u32, height: u32, scale: f64) -> Page {
+    let (_, _, page_w, page_h) = sheet_box(width, height, scale);
+    layout_page(words, start, roman, italic, page_w, page_h, scale)
 }
 
 fn cover_slot(scale: f64, cover: &Cover) -> (u32, u32, u32, u32) {
@@ -633,6 +669,8 @@ fn layout_page(words: &str, start: usize, roman: &Font, italic: &Font, width: u3
         start,
         end,
         lines,
+        width,
+        height,
         px: frame.px,
         margin_x: frame.margin_x,
         margin_y: frame.margin_y,
@@ -832,12 +870,26 @@ fn paint_page(
     height: u32,
     page: &Page,
     origin_x: f64,
+    origin_y: f64,
     roman: &Font,
     italic: &Font,
     rasters: &mut HashMap<(bool, char), Raster>,
 ) {
+    fill_rect(
+        buffer,
+        width,
+        height,
+        origin_x.round() as i32,
+        origin_y.round() as i32,
+        page.width,
+        page.height,
+        PAPER,
+    );
     for (index, line) in page.lines.iter().enumerate() {
-        let baseline = page.margin_y + page.ascent + index as f32 * page.line_h;
+        let baseline = origin_y as f32 + page.margin_y + page.ascent + index as f32 * page.line_h;
+        if baseline < -page.line_h {
+            continue;
+        }
         if baseline - page.ascent > height as f32 {
             break;
         }
@@ -861,6 +913,23 @@ fn paint_page(
                 (origin_x + page.margin_x as f64 + glyph.x as f64).round() as i32,
                 baseline.round() as i32,
             );
+        }
+    }
+}
+
+fn fill_rect(buffer: &mut [u32], width: u32, height: u32, x: i32, y: i32, rect_w: u32, rect_h: u32, color: u32) {
+    for row in 0..rect_h {
+        let dest_y = y + row as i32;
+        if dest_y < 0 || dest_y >= height as i32 {
+            continue;
+        }
+        let dest_row = dest_y as u32 * width;
+        for col in 0..rect_w {
+            let dest_x = x + col as i32;
+            if dest_x < 0 || dest_x >= width as i32 {
+                continue;
+            }
+            buffer[(dest_row + dest_x as u32) as usize] = color;
         }
     }
 }
@@ -996,8 +1065,8 @@ mod tests {
         let page = layout_page("To", 0, &roman, &italic, 400, 80, 1.0);
         let mut rasters = HashMap::new();
         let mut buffer = vec![0u32; 400 * 80];
-        paint_page(&mut buffer, 400, 80, &page, 0.0, &roman, &italic, &mut rasters);
-        let rows: Vec<usize> = (0..80).filter(|y| (0..400).any(|x| buffer[y * 400 + x] != 0)).collect();
+        paint_page(&mut buffer, 400, 80, &page, 0.0, 0.0, &roman, &italic, &mut rasters);
+        let rows: Vec<usize> = (0..80).filter(|y| (0..400).any(|x| buffer[y * 400 + x] != PAPER)).collect();
         let baseline = (page.margin_y + page.ascent).round() as usize;
         assert!(!rows.is_empty(), "T drew nothing");
         assert!(rows[0] < baseline, "T is below its baseline: rows {rows:?} baseline {baseline}");
