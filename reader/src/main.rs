@@ -111,6 +111,15 @@ struct Page {
     height: u32,
     margin_x: f32,
     margin_y: f32,
+    /// The sheet, drawn once. A turn copies this picture.
+    picture: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct Mark {
+    at: usize,
+    role: Role,
+    italic: bool,
 }
 
 struct Spread {
@@ -131,6 +140,7 @@ struct Glide {
 struct App {
     cover: Cover,
     words: String,
+    marks: Vec<Mark>,
     roman: Font,
     italic: Font,
     bold: Font,
@@ -372,9 +382,6 @@ impl App {
             self.commit_back();
         } else {
             self.shift = 0.0;
-            if let Some(spread) = &mut self.spread {
-                spread.prev = None;
-            }
         }
         if let Some(window) = &self.window {
             window.request_redraw();
@@ -386,29 +393,44 @@ impl App {
             self.shift = 0.0;
             return;
         };
-        let Some(next) = spread.next.take() else {
+        let Some(arrived) = spread.next.take() else {
             self.shift = 0.0;
             return;
         };
-        self.place = next.start;
-        spread.prev = None;
-        spread.current = next;
+        let left = std::mem::replace(&mut spread.current, arrived);
+        spread.prev = Some(left);
+        self.place = spread.current.start;
         self.shift = 0.0;
         let end = spread.current.end;
         let width = spread.width;
         let height = spread.height;
         let scale = f64::from_bits(spread.scale_bits);
-        let faces = Faces {
-            roman: &self.roman,
-            italic: &self.italic,
-            bold: &self.bold,
-            bold_italic: &self.bold_italic,
-        };
-        let next = if end < self.words.len() {
-            Some(layout_sheet(&self.words, end, &faces, width, height, scale))
+        let mut next = if end < self.words.len() {
+            Some(layout_sheet(
+                &self.words,
+                end,
+                &self.roman,
+                &self.italic,
+                &self.bold,
+                &self.bold_italic,
+                &self.marks,
+                width,
+                height,
+                scale,
+            ))
         } else {
             None
         };
+        if let Some(page) = &mut next {
+            stamp_page(
+                page,
+                &self.roman,
+                &self.italic,
+                &self.bold,
+                &self.bold_italic,
+                &mut self.rasters,
+            );
+        }
         if let Some(spread) = &mut self.spread {
             spread.next = next;
         }
@@ -427,6 +449,40 @@ impl App {
         spread.next = Some(left);
         self.place = spread.current.start;
         self.shift = 0.0;
+        let start = self.place;
+        let width = spread.width;
+        let height = spread.height;
+        let scale = f64::from_bits(spread.scale_bits);
+        let (_, _, page_w, page_h) = sheet_box(width, height, scale);
+        let mut prev = if start > 0 {
+            page_before(
+                &self.words,
+                start,
+                &self.roman,
+                &self.italic,
+                &self.bold,
+                &self.bold_italic,
+                &self.marks,
+                page_w,
+                page_h,
+                scale,
+            )
+        } else {
+            None
+        };
+        if let Some(page) = &mut prev {
+            stamp_page(
+                page,
+                &self.roman,
+                &self.italic,
+                &self.bold,
+                &self.bold_italic,
+                &mut self.rasters,
+            );
+        }
+        if let Some(spread) = &mut self.spread {
+            spread.prev = prev;
+        }
     }
 
     fn redraw(&mut self) {
@@ -455,47 +511,41 @@ impl App {
             let shift = self.shift;
             let window_w = width.get() as f64;
             let (page_x, page_y, _, _) = sheet_box(width.get(), height.get(), scale);
-            let faces = Faces {
-                roman: &self.roman,
-                italic: &self.italic,
-                bold: &self.bold,
-                bold_italic: &self.bold_italic,
-            };
             let spread = self.spread.as_ref().expect("the book has no page");
-            paint_page(
+            blit_picture(
                 &mut buffer,
                 width.get(),
                 height.get(),
-                &spread.current,
+                &spread.current.picture,
+                spread.current.width,
+                spread.current.height,
                 page_x - shift,
                 page_y,
-                &faces,
-                &mut self.rasters,
             );
             if shift > 0.0 {
                 if let Some(next) = &spread.next {
-                    paint_page(
+                    blit_picture(
                         &mut buffer,
                         width.get(),
                         height.get(),
-                        next,
+                        &next.picture,
+                        next.width,
+                        next.height,
                         page_x + window_w - shift,
                         page_y,
-                        &faces,
-                        &mut self.rasters,
                     );
                 }
             } else if shift < 0.0 {
                 if let Some(prev) = &spread.prev {
-                    paint_page(
+                    blit_picture(
                         &mut buffer,
                         width.get(),
                         height.get(),
-                        prev,
+                        &prev.picture,
+                        prev.width,
+                        prev.height,
                         page_x - window_w - shift,
                         page_y,
-                        &faces,
-                        &mut self.rasters,
                     );
                 }
             }
@@ -521,18 +571,58 @@ impl App {
         self.glide = None;
         self.pending = 0;
         self.dragging = false;
-        let faces = Faces {
-            roman: &self.roman,
-            italic: &self.italic,
-            bold: &self.bold,
-            bold_italic: &self.bold_italic,
-        };
-        let current = layout_sheet(&self.words, self.place, &faces, width, height, scale);
-        let next = if current.end < self.words.len() {
-            Some(layout_sheet(&self.words, current.end, &faces, width, height, scale))
+        let mut current = layout_sheet(
+            &self.words,
+            self.place,
+            &self.roman,
+            &self.italic,
+            &self.bold,
+            &self.bold_italic,
+            &self.marks,
+            width,
+            height,
+            scale,
+        );
+        let mut next = if current.end < self.words.len() {
+            Some(layout_sheet(
+                &self.words,
+                current.end,
+                &self.roman,
+                &self.italic,
+                &self.bold,
+                &self.bold_italic,
+                &self.marks,
+                width,
+                height,
+                scale,
+            ))
         } else {
             None
         };
+        let (_, _, page_w, page_h) = sheet_box(width, height, scale);
+        let mut prev = if current.start > 0 {
+            page_before(
+                &self.words,
+                current.start,
+                &self.roman,
+                &self.italic,
+                &self.bold,
+                &self.bold_italic,
+                &self.marks,
+                page_w,
+                page_h,
+                scale,
+            )
+        } else {
+            None
+        };
+        stamp_page(&mut current, &self.roman, &self.italic, &self.bold, &self.bold_italic, &mut self.rasters);
+        if let Some(page) = &mut next {
+            stamp_page(page, &self.roman, &self.italic, &self.bold, &self.bold_italic, &mut self.rasters);
+        }
+        if let Some(page) = &mut prev {
+            stamp_page(page, &self.roman, &self.italic, &self.bold, &self.bold_italic, &mut self.rasters);
+        }
         self.place = current.start;
         self.spread = Some(Spread {
             width,
@@ -540,7 +630,7 @@ impl App {
             scale_bits: bits,
             current,
             next,
-            prev: None,
+            prev,
         });
     }
 
@@ -555,13 +645,21 @@ impl App {
         let height = spread.height;
         let scale = f64::from_bits(spread.scale_bits);
         let (_, _, page_w, page_h) = sheet_box(width, height, scale);
-        let faces = Faces {
-            roman: &self.roman,
-            italic: &self.italic,
-            bold: &self.bold,
-            bold_italic: &self.bold_italic,
-        };
-        let prev = page_before(&self.words, self.place, &faces, page_w, page_h, scale);
+        let mut prev = page_before(
+            &self.words,
+            self.place,
+            &self.roman,
+            &self.italic,
+            &self.bold,
+            &self.bold_italic,
+            &self.marks,
+            page_w,
+            page_h,
+            scale,
+        );
+        if let Some(page) = &mut prev {
+            stamp_page(page, &self.roman, &self.italic, &self.bold, &self.bold_italic, &mut self.rasters);
+        }
         if let Some(spread) = &mut self.spread {
             spread.prev = prev;
         }
@@ -618,9 +716,21 @@ fn sheet_box(width: u32, height: u32, scale: f64) -> (f64, f64, u32, u32) {
     (x, y, page_w, page_h)
 }
 
-fn layout_sheet(words: &str, start: usize, faces: &Faces, width: u32, height: u32, scale: f64) -> Page {
+fn layout_sheet(
+    words: &str,
+    start: usize,
+    roman: &Font,
+    italic: &Font,
+    bold: &Font,
+    bold_italic: &Font,
+    marks: &[Mark],
+    width: u32,
+    height: u32,
+    scale: f64,
+) -> Page {
+    let faces = Faces { roman, italic, bold, bold_italic };
     let (_, _, page_w, page_h) = sheet_box(width, height, scale);
-    layout_page(words, start, faces, page_w, page_h, scale)
+    layout_page(words, start, &faces, marks, page_w, page_h, scale)
 }
 
 fn cover_slot(scale: f64, cover: &Cover) -> (u32, u32, u32, u32) {
@@ -719,10 +829,10 @@ fn frame_for(roman: &Font, width: u32, height: u32, scale: f64) -> Frame {
     }
 }
 
-fn layout_page(words: &str, start: usize, faces: &Faces, width: u32, height: u32, scale: f64) -> Page {
+fn layout_page(words: &str, start: usize, faces: &Faces, marks: &[Mark], width: u32, height: u32, scale: f64) -> Page {
     let frame = frame_for(faces.roman, width, height, scale);
     let start = floor_char(words, start.min(words.len()));
-    let (lines, end) = break_lines(words, start, &frame, faces, frame.room, usize::MAX);
+    let (lines, end) = break_lines(words, start, &frame, faces, marks, frame.room, usize::MAX);
     Page {
         start,
         end,
@@ -731,10 +841,23 @@ fn layout_page(words: &str, start: usize, faces: &Faces, width: u32, height: u32
         height,
         margin_x: frame.margin_x,
         margin_y: frame.margin_y,
+        picture: Vec::new(),
     }
 }
 
-fn page_before(words: &str, start: usize, faces: &Faces, width: u32, height: u32, scale: f64) -> Option<Page> {
+fn page_before(
+    words: &str,
+    start: usize,
+    roman: &Font,
+    italic: &Font,
+    bold: &Font,
+    bold_italic: &Font,
+    marks: &[Mark],
+    width: u32,
+    height: u32,
+    scale: f64,
+) -> Option<Page> {
+    let faces = Faces { roman, italic, bold, bold_italic };
     if start == 0 {
         return None;
     }
@@ -744,10 +867,10 @@ fn page_before(words: &str, start: usize, faces: &Faces, width: u32, height: u32
     loop {
         let from = source_line_start(words, floor_char(words, start.saturating_sub(window)));
         if from == seen {
-            return Some(layout_page(words, 0, faces, width, height, scale));
+            return Some(layout_page(words, 0, &faces, marks, width, height, scale));
         }
         seen = from;
-        let (lines, _) = break_lines(words, from, &frame, faces, f32::MAX, start);
+        let (lines, _) = break_lines(words, from, &frame, &faces, marks, f32::MAX, start);
         if lines.is_empty() {
             if from == 0 {
                 return None;
@@ -766,7 +889,7 @@ fn page_before(words: &str, start: usize, faces: &Faces, width: u32, height: u32
             from_idx = index;
         }
         if from_idx > 0 || from == 0 {
-            return Some(layout_page(words, lines[from_idx].at, faces, width, height, scale));
+            return Some(layout_page(words, lines[from_idx].at, &faces, marks, width, height, scale));
         }
         window = window.saturating_mul(2).max(start);
     }
@@ -777,17 +900,17 @@ fn break_lines(
     start: usize,
     frame: &Frame,
     faces: &Faces,
+    marks: &[Mark],
     max_height: f32,
     stop_before: usize,
 ) -> (Vec<Line>, usize) {
-    let marks = mark_paragraphs(words);
     let looks = looks_for(frame, faces);
     let mut widths: HashMap<(bool, bool, u32, char), f32> = HashMap::new();
     let mut lines = Vec::new();
     let mut line: Vec<Tok> = Vec::new();
     let mut line_w = 0.0f32;
     let mut line_at: Option<usize> = None;
-    let mut italic_on = italic_at(words, start);
+    let mut italic_on = italic_near(words, marks, start);
     let mut last_space: Option<usize> = None;
     let mut byte = start;
 
@@ -953,9 +1076,10 @@ fn look_at(px: f32, bold: bool, center: bool, font: &Font) -> Look {
     }
 }
 
-fn mark_paragraphs(words: &str) -> Vec<(usize, Role)> {
+fn mark_paragraphs(words: &str) -> Vec<Mark> {
     let mut marks = Vec::new();
     let mut after_chapter = false;
+    let mut italic = false;
     let mut start = 0usize;
     let bytes = words.as_bytes();
     let mut index = 0usize;
@@ -964,7 +1088,8 @@ fn mark_paragraphs(words: &str) -> Vec<(usize, Role)> {
             if start < index {
                 let role = classify(&words[start..index], after_chapter);
                 after_chapter = role == Role::Label;
-                marks.push((start, role));
+                marks.push(Mark { at: start, role, italic });
+                italic = italic_scan(&words[start..index], italic);
             }
             index += 2;
             start = index;
@@ -973,7 +1098,11 @@ fn mark_paragraphs(words: &str) -> Vec<(usize, Role)> {
         index += 1;
     }
     if start < words.len() {
-        marks.push((start, classify(&words[start..], after_chapter)));
+        marks.push(Mark {
+            at: start,
+            role: classify(&words[start..], after_chapter),
+            italic,
+        });
     }
     marks
 }
@@ -1005,20 +1134,26 @@ fn classify(text: &str, after_chapter: bool) -> Role {
     Role::Body
 }
 
-fn role_at(marks: &[(usize, Role)], at: usize) -> Role {
-    let mut role = Role::Body;
-    for (start, next) in marks {
-        if *start > at {
-            break;
-        }
-        role = *next;
+fn role_at(marks: &[Mark], at: usize) -> Role {
+    match marks.binary_search_by_key(&at, |mark| mark.at) {
+        Ok(index) => marks[index].role,
+        Err(0) => Role::Body,
+        Err(index) => marks[index - 1].role,
     }
-    role
 }
 
-fn italic_at(words: &str, start: usize) -> bool {
-    let mut on = false;
-    for ch in words[..start].chars() {
+fn italic_near(words: &str, marks: &[Mark], start: usize) -> bool {
+    let start = start.min(words.len());
+    let (from, on) = match marks.binary_search_by_key(&start, |mark| mark.at) {
+        Ok(index) => return marks[index].italic,
+        Err(0) => (0, false),
+        Err(index) => (marks[index - 1].at, marks[index - 1].italic),
+    };
+    italic_scan(&words[from..start], on)
+}
+
+fn italic_scan(text: &str, mut on: bool) -> bool {
+    for ch in text.chars() {
         if ch == '\u{2039}' {
             on = true;
         } else if ch == '\u{203a}' {
@@ -1043,6 +1178,64 @@ fn source_line_start(words: &str, index: usize) -> usize {
     match words[..index].rfind('\n') {
         Some(newline) => newline + 1,
         None => 0,
+    }
+}
+
+fn stamp_page(
+    page: &mut Page,
+    roman: &Font,
+    italic: &Font,
+    bold: &Font,
+    bold_italic: &Font,
+    rasters: &mut HashMap<(bool, bool, u32, char), Raster>,
+) {
+    let faces = Faces { roman, italic, bold, bold_italic };
+    page.picture = stamp(page, &faces, rasters);
+}
+
+fn stamp(page: &Page, faces: &Faces, rasters: &mut HashMap<(bool, bool, u32, char), Raster>) -> Vec<u32> {
+    let mut picture = vec![0; (page.width as usize).saturating_mul(page.height as usize)];
+    paint_page(&mut picture, page.width, page.height, page, 0.0, 0.0, faces, rasters);
+    picture
+}
+
+fn blit_picture(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    picture: &[u32],
+    pic_w: u32,
+    pic_h: u32,
+    origin_x: f64,
+    origin_y: f64,
+) {
+    if picture.is_empty() || pic_w == 0 || pic_h == 0 {
+        return;
+    }
+    let x0 = origin_x.round() as i32;
+    let y0 = origin_y.round() as i32;
+    for row in 0..pic_h {
+        let dest_y = y0 + row as i32;
+        if dest_y < 0 || dest_y >= height as i32 {
+            continue;
+        }
+        let mut src_x = 0i32;
+        let mut dest_x = x0;
+        let mut span = pic_w as i32;
+        if dest_x < 0 {
+            src_x -= dest_x;
+            span += dest_x;
+            dest_x = 0;
+        }
+        if dest_x + span > width as i32 {
+            span = width as i32 - dest_x;
+        }
+        if span <= 0 {
+            continue;
+        }
+        let src = row as usize * pic_w as usize + src_x as usize;
+        let dest = dest_y as usize * width as usize + dest_x as usize;
+        buffer[dest..dest + span as usize].copy_from_slice(&picture[src..src + span as usize]);
     }
 }
 
@@ -1194,10 +1387,12 @@ fn load_book() -> (Cover, String) {
 
 fn main() {
     let (cover, words) = load_book();
+    let marks = mark_paragraphs(&words);
     let event_loop = EventLoop::new().expect("the desktop has no event loop");
     let mut app = App {
         cover,
         words,
+        marks,
         roman: load_font(ROMAN),
         italic: load_font(ITALIC),
         bold: load_font(BOLD),
@@ -1249,18 +1444,32 @@ mod tests {
         }
     }
 
+    fn laid(words: &str, start: usize, faces: &Faces, marks: &[Mark], width: u32, height: u32) -> Page {
+        layout_page(words, start, faces, marks, width, height, 1.0)
+    }
+
+    fn before(words: &str, start: usize, faces: &Faces, marks: &[Mark], width: u32, height: u32) -> Option<Page> {
+        page_before(
+            words,
+            start,
+            faces.roman,
+            faces.italic,
+            faces.bold,
+            faces.bold_italic,
+            marks,
+            width,
+            height,
+            1.0,
+        )
+    }
+
     #[test]
     fn italics_are_marks_and_blank_lines_stay() {
         let loaded = Loaded::new();
         let faces = loaded.faces();
-        let page = layout_page(
-            "To Professoressa Hilary\n\nA word ‹italic› here\n",
-            0,
-            &faces,
-            900,
-            400,
-            1.0,
-        );
+        let words = "To Professoressa Hilary\n\nA word ‹italic› here\n";
+        let marks = mark_paragraphs(words);
+        let page = laid(words, 0, &faces, &marks, 900, 400);
         let line = |n: usize| page.lines[n].glyphs.iter().map(|glyph| glyph.ch).collect::<String>();
         assert_eq!(line(0), "To Professoressa Hilary");
         assert!(page.lines[1].glyphs.is_empty());
@@ -1273,10 +1482,12 @@ mod tests {
     fn a_capital_t_sits_on_the_baseline() {
         let loaded = Loaded::new();
         let faces = loaded.faces();
-        let page = layout_page("To", 0, &faces, 400, 80, 1.0);
+        let marks = mark_paragraphs("To");
+        let page = laid("To", 0, &faces, &marks, 400, 80);
         let mut rasters = HashMap::new();
+        let picture = stamp(&page, &faces, &mut rasters);
         let mut buffer = vec![0u32; 400 * 80];
-        paint_page(&mut buffer, 400, 80, &page, 0.0, 0.0, &faces, &mut rasters);
+        blit_picture(&mut buffer, 400, 80, &picture, page.width, page.height, 0.0, 0.0);
         let rows: Vec<usize> = (0..80).filter(|y| (0..400).any(|x| buffer[y * 400 + x] != PAPER)).collect();
         let baseline = (page.margin_y + page.lines[0].ascent).round() as usize;
         assert!(!rows.is_empty(), "T drew nothing");
@@ -1289,16 +1500,17 @@ mod tests {
         let loaded = Loaded::new();
         let faces = loaded.faces();
         let words = (0..80).map(|n| format!("line {n} of the book")).collect::<Vec<_>>().join("\n");
-        let page = layout_page(&words, 0, &faces, 400, 200, 1.0);
+        let marks = mark_paragraphs(&words);
+        let page = laid(&words, 0, &faces, &marks, 400, 200);
         assert!(page.end > page.start);
         assert!(page.end < words.len());
-        let next = layout_page(&words, page.end, &faces, 400, 200, 1.0);
+        let next = laid(&words, page.end, &faces, &marks, 400, 200);
         assert_eq!(next.start, page.end);
-        let back = page_before(&words, next.start, &faces, 400, 200, 1.0).expect("a previous page");
+        let back = before(&words, next.start, &faces, &marks, 400, 200).expect("a previous page");
         assert_eq!(back.start, page.start);
         assert_eq!(back.end, page.end);
-        let third = layout_page(&words, next.end, &faces, 400, 200, 1.0);
-        let back_two = page_before(&words, third.start, &faces, 400, 200, 1.0).expect("page two");
+        let third = laid(&words, next.end, &faces, &marks, 400, 200);
+        let back_two = before(&words, third.start, &faces, &marks, 400, 200).expect("page two");
         assert_eq!(back_two.start, next.start);
         assert_eq!(back_two.end, next.end);
     }
@@ -1308,9 +1520,10 @@ mod tests {
         let loaded = Loaded::new();
         let faces = loaded.faces();
         let words = format!("Hello ‹{}› end", "word ".repeat(200));
-        let page = layout_page(&words, 0, &faces, 320, 180, 1.0);
+        let marks = mark_paragraphs(&words);
+        let page = laid(&words, 0, &faces, &marks, 320, 180);
         assert!(page.end < words.len());
-        let next = layout_page(&words, page.end, &faces, 320, 180, 1.0);
+        let next = laid(&words, page.end, &faces, &marks, 320, 180);
         assert!(next.lines.iter().flat_map(|line| &line.glyphs).any(|glyph| glyph.italic));
     }
 
@@ -1327,7 +1540,8 @@ CHAPTER ONE\n\n\
 A Most Solemn Act of Justice\n\n\
 CAMPO DE' FIORI, ROME\n\n\
 Into the woods young Actaeon unleashed\n\n";
-        let page = layout_page(words, 0, &faces, 900, 1400, 1.0);
+        let marks = mark_paragraphs(words);
+        let page = laid(words, 0, &faces, &marks, 900, 1400);
         let text = |line: &Line| line.glyphs.iter().map(|glyph| glyph.ch).collect::<String>();
         let find = |needle: &str| {
             page.lines.iter().find(|line| text(line) == needle).unwrap_or_else(|| panic!("missing {needle}"))
@@ -1353,15 +1567,28 @@ Into the woods young Actaeon unleashed\n\n";
         let (_cover, words) = load_book();
         let loaded = Loaded::new();
         let faces = loaded.faces();
+        let marks = mark_paragraphs(&words);
         let started = Instant::now();
-        let page = layout_page(&words, 0, &faces, 960, 600, 1.0);
-        let next = layout_page(&words, page.end, &faces, 960, 600, 1.0);
+        let page = laid(&words, 0, &faces, &marks, 960, 600);
+        let next = laid(&words, page.end, &faces, &marks, 960, 600);
         let elapsed = started.elapsed();
         assert!(page.lines.len() < 80, "the first page held the book");
         assert!(next.end < words.len() / 4, "two pages reached {}", next.end);
-        assert!(elapsed < Duration::from_millis(400), "two pages took {elapsed:?}");
-        let again = layout_page(&words, page.start, &faces, 1200, 800, 1.0);
+        assert!(elapsed < Duration::from_millis(80), "two pages took {elapsed:?}");
+        let again = laid(&words, page.start, &faces, &marks, 1200, 800);
         assert_eq!(again.start, page.start);
         assert!(again.end >= page.end);
+        let mut rasters = HashMap::new();
+        let warm = Instant::now();
+        let _ = stamp(&page, &faces, &mut rasters);
+        let _ = stamp(&next, &faces, &mut rasters);
+        let third = laid(&words, next.end, &faces, &marks, 960, 600);
+        let _ = stamp(&third, &faces, &mut rasters);
+        let late = laid(&words, words.len() / 2, &faces, &marks, 960, 600);
+        let back = before(&words, late.end, &faces, &marks, 960, 600).expect("a page in the middle, from the far side");
+        assert!(back.end > back.start);
+        assert!(back.end <= late.end);
+        let turn = warm.elapsed();
+        assert!(turn < Duration::from_millis(80), "a later turn took {turn:?}");
     }
 }
